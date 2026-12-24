@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from app.core.config import Settings
 from app.database.connection import get_connection
 from app.database.schema import initialize_database
@@ -11,9 +12,34 @@ from app.ingestion.service import (
     list_documents,
 )
 from app.notebooks.service import create_notebook
+from app.vector_store import service as vector_service
 
+@pytest.fixture
+def mock_vector_indexing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str, int]]:
+    indexed: list[tuple[str, str, int]] = []
 
-def test_process_document_persists_chunks(tmp_path: Path) -> None:
+    def fake_index_document_chunks(
+        notebook_id: str,
+        document_id: str,
+        chunks: list[object],
+        settings: Settings | None = None,
+    ) -> int:
+        indexed.append((notebook_id, document_id, len(chunks)))
+        return len(chunks)
+
+    monkeypatch.setattr(
+        vector_service,
+        "index_document_chunks",
+        fake_index_document_chunks,
+    )
+    return indexed
+
+def test_process_document_persists_chunks(
+    tmp_path: Path,
+    mock_vector_indexing: list[tuple[str, str, int]],
+    ) -> None:
     settings = Settings(data_dir=tmp_path)
     initialize_database(settings)
     notebook = create_notebook("Research", settings=settings)
@@ -44,10 +70,16 @@ def test_process_document_persists_chunks(tmp_path: Path) -> None:
             (document.id,),
         ).fetchone()["status"]
 
-    assert status == "pending"
+    assert status == "ready"
+    assert mock_vector_indexing == [
+        (notebook.id, document.id, len(chunks))
+    ]
 
 
-def test_reprocessing_replaces_existing_chunks(tmp_path: Path) -> None:
+def test_reprocessing_replaces_existing_chunks(
+    tmp_path: Path,
+    mock_vector_indexing: list[tuple[str, str, int]],
+    ) -> None:
     settings = Settings(data_dir=tmp_path)
     initialize_database(settings)
     notebook = create_notebook("Research", settings=settings)
@@ -75,7 +107,10 @@ def test_reprocessing_replaces_existing_chunks(tmp_path: Path) -> None:
     assert list_chunks(document.id, settings) == second_chunks
 
 
-def test_deleting_document_cascades_to_chunks(tmp_path: Path) -> None:
+def test_deleting_document_cascades_to_chunks(
+    tmp_path: Path,
+    mock_vector_indexing: list[tuple[str, str, int]],
+    ) -> None:
     settings = Settings(data_dir=tmp_path)
     initialize_database(settings)
     notebook = create_notebook("Research", settings=settings)
@@ -96,3 +131,33 @@ def test_deleting_document_cascades_to_chunks(tmp_path: Path) -> None:
         ).fetchone()[0]
 
     assert chunk_count == 0
+    
+def test_failed_indexing_keeps_document_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(data_dir=tmp_path)
+    initialize_database(settings)
+    notebook = create_notebook("Research", settings=settings)
+    document = add_document(
+        notebook.id,
+        "notes.txt",
+        b"Text to prepare.",
+        settings,
+    )
+
+    def fail_indexing(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("Indexing failed.")
+
+    monkeypatch.setattr(
+        vector_service,
+        "index_document_chunks",
+        fail_indexing,
+    )
+
+    with pytest.raises(RuntimeError, match="Indexing failed"):
+        process_document(document.id, settings=settings)
+
+    stored_document = list_documents(notebook.id, settings)[0]
+    assert stored_document.status == "pending"
+    assert stored_document.chunk_count > 0

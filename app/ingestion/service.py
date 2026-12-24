@@ -237,6 +237,9 @@ def delete_document(
                 ),
             )
 
+        from app.vector_store.service import delete_document_chunks
+
+        delete_document_chunks(document_id, active_settings)
         deleted = True
     finally:
         if moved and archived_path.exists():
@@ -304,6 +307,8 @@ def process_document(
         for chunk in chunks
     ]
 
+    from app.vector_store.service import index_document_chunks
+
     with get_connection(active_settings) as connection:
         document_exists = connection.execute(
             "SELECT id FROM documents WHERE id = ?",
@@ -336,7 +341,28 @@ def process_document(
             ],
         )
         connection.execute(
-            "UPDATE documents SET error_message = NULL WHERE id = ?",
+            """
+            UPDATE documents
+            SET status = 'pending', error_message = NULL
+            WHERE id = ?
+            """,
+            (document_id,),
+        )
+
+    index_document_chunks(
+        notebook_id=document_row["notebook_id"],
+        document_id=document_id,
+        chunks=stored_chunks,
+        settings=active_settings,
+    )
+
+    with get_connection(active_settings) as connection:
+        connection.execute(
+            """
+            UPDATE documents
+            SET status = 'ready', error_message = NULL
+            WHERE id = ?
+            """,
             (document_id,),
         )
 

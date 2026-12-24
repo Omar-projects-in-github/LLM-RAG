@@ -7,7 +7,10 @@ from app.ingestion.service import (
     list_documents,
     process_document,
 )
+from app.llm.ollama_provider import OllamaProvider
 from app.notebooks.service import Notebook, NotebookNotFoundError
+from app.rag.service import build_rag_messages
+from app.chat.service import add_chat_message, list_chat_messages
 
 
 def _return_to_library() -> None:
@@ -17,8 +20,8 @@ def _return_to_library() -> None:
 def _render_sources(notebook: Notebook) -> None:
     st.subheader("Sources")
     st.caption(
-        "Files are stored locally. Prepare text chunks before embeddings "
-        "and retrieval are available."
+        "Files are stored locally. Prepare and index a source to make it "
+        "searchable in this notebook."
     )
 
     with st.form(
@@ -77,32 +80,41 @@ def _render_sources(notebook: Notebook) -> None:
                 st.caption(f"Uploaded: {document.uploaded_at}")
 
             with status_column:
-                if document.chunk_count:
+                if document.status == "ready":
+                    st.caption(
+                        f"{document.chunk_count} chunks indexed and searchable"
+                    )
+                elif document.chunk_count:
                     st.caption(
                         f"{document.chunk_count} chunks prepared; "
-                        "embeddings pending"
+                        "indexing pending"
                     )
                 else:
-                    st.caption("Pending text preparation")
+                    st.caption("Pending preparation and indexing")
 
             with process_column:
-                if document.chunk_count == 0 and st.button(
-                    "Prepare text",
+                if document.status != "ready" and st.button(
+                    "Prepare & index",
                     key=f"prepare_document_{document.id}",
                 ):
                     try:
                         with st.spinner(
-                            f"Preparing {document.original_filename}..."
+                            f"Preparing and indexing "
+                            f"{document.original_filename}..."
                         ):
                             chunks = process_document(document.id)
                     except (
                         DocumentNotFoundError,
                         OSError,
+                        RuntimeError,
                         ValueError,
                     ) as error:
-                        st.error(f"Could not prepare the source: {error}")
+                        st.error(f"Could not index the source: {error}")
                     else:
-                        st.success(f"Prepared {len(chunks)} text chunks.")
+                        st.success(
+                            f"Indexed {len(chunks)} chunks; "
+                            "the source is searchable."
+                        )
                         st.rerun()
 
             with action_column:
@@ -117,6 +129,69 @@ def _render_sources(notebook: Notebook) -> None:
                     else:
                         st.rerun()
 
+def _render_chat(notebook: Notebook) -> None:
+    messages = list_chat_messages(notebook.id)
+
+    for message in messages:
+        with st.chat_message(message.role):
+            st.markdown(message.content)
+
+    prompt = st.chat_input("Ask a question about your sources")
+
+    if not prompt:
+        return
+
+    add_chat_message(
+        notebook.id,
+        "user",
+        prompt,
+    )
+
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    try:
+        rag_messages, context = build_rag_messages(
+            notebook_id=notebook.id,
+            query=prompt,
+            top_k=5,
+        )
+        provider = OllamaProvider()
+
+        if not provider.health_check():
+            raise RuntimeError(
+                "The qwen2.5:3b Ollama model is unavailable."
+            )
+
+        with st.chat_message("assistant"):
+            answer = st.write_stream(
+                provider.generate_stream(rag_messages)
+            )
+
+        if context:
+            with st.expander("Retrieved sources"):
+                for index, item in enumerate(context, start=1):
+                    if item.page_number is not None:
+                        location = f"page {item.page_number}"
+                    else:
+                        location = f"chunk {item.chunk_index + 1}"
+
+                    st.markdown(
+                        f"{index}. **{item.source_name}**, {location} "
+                        f"(RRF: {item.rrf_score:.4f})"
+                    )
+                    st.caption(item.text)
+
+    except (OSError, RuntimeError, ValueError) as error:
+        answer = f"Could not generate an answer: {error}"
+        with st.chat_message("assistant"):
+            st.error(answer)
+
+    add_chat_message(
+        notebook.id,
+        "assistant",
+        answer,
+    )
 
 def render_notebook_workspace(notebook: Notebook) -> None:
     with st.sidebar:
@@ -134,7 +209,4 @@ def render_notebook_workspace(notebook: Notebook) -> None:
         _render_sources(notebook)
 
     with chat_tab:
-        st.info(
-            "Notebook chat is not connected yet. It will be added after "
-            "document ingestion and retrieval are implemented."
-        )
+        _render_chat(notebook)

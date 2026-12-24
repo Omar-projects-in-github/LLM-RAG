@@ -52,3 +52,25 @@ def initialize_database(settings: Settings | None = None) -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                notebook_id TEXT NOT NULL,
+                role TEXT NOT NULL
+                    CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL
+                    CHECK (length(trim(content)) > 0),
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (notebook_id)
+                    REFERENCES notebooks(id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_notebook_created
+            ON chat_messages(notebook_id, created_at, id)
+            """
+        )

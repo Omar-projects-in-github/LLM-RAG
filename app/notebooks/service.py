@@ -156,7 +156,10 @@ def delete_notebook(
             if document_directory.exists():
                 document_directory.replace(archived_directory)
                 archived = True
+                
+        from app.vector_store.service import delete_notebook_chunks
 
+        delete_notebook_chunks(notebook_id, active_settings)
         deleted = True
     finally:
         if archived and archived_directory.exists():
